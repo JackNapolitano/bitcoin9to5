@@ -189,102 +189,121 @@ const renderDashboard = (data) => {
     return '█'.repeat(filled) + '░'.repeat(width - filled)
   }
 
-  const fmt = (n) => '$' + n.toLocaleString('en-US', { maximumFractionDigits: 0 })
+  // Strip ANSI codes to get visual width
+  const visualWidth = (str) => str.replace(/\x1b\[[0-9;]*m/g, '').length
+
+  const fmt = (n) => n != null ? '$' + n.toLocaleString('en-US', { maximumFractionDigits: 0 }) : '$--'
   const fmtPct = (n) => (n >= 0 ? '+' : '') + n.toFixed(2) + '%'
   const fmtHours = (h) => {
     const hrs = Math.floor(h)
     const mins = Math.round((h - hrs) * 60)
-    return `${hrs}h ${mins}m`
+    return `${hrs}h ${mins.toString().padStart(2, '0')}m`
   }
 
   // Clear screen and move cursor to top
   console.clear()
 
-  const width = 63
-  const line = (content) => console.log(content)
-  const border = (char) => char.repeat(width)
+  const width = 50
+  const row = (content) => {
+    const pad = width - visualWidth(content)
+    console.log(`│ ${content}${' '.repeat(Math.max(0, pad))} │`)
+  }
+  const border = () => '─'.repeat(width + 2)
 
-  line(`┌${border('─')}┐`)
+  console.log(`┌${border()}┐`)
 
   if (data.side === 'flat') {
-    line(`│  ${c.dim}BTC PERP${c.reset}                                       ${c.dim}FLAT${c.reset}      │`)
-    line(`├${border('─')}┤`)
-    line(`│  ${c.dim}No open position${c.reset}                                          │`)
+    row(`${c.dim}BTC PERP${c.reset}                     Position: ${c.dim}NONE${c.reset}`)
+    console.log(`├${border()}┤`)
+    row(`BTC: ${c.bold}${fmt(data.current)}${c.reset}`)
+    row('')
+    // Show bot intent
+    const now = DateTime.now().setZone(tz)
+    const isWeekend = now.weekday >= 6
+    const holiday = isHoliday()
+    if (data.zone === 'long' && (isWeekend || holiday)) {
+      const reason = isWeekend ? 'weekend' : 'holiday'
+      row(`${c.yellow}IDLE${c.reset} ${c.dim}– no trading (${reason})${c.reset}`)
+    } else if (data.zone === 'long') {
+      row(`${c.yellow}IDLE${c.reset} ${c.dim}– missed long entry, waiting for short${c.reset}`)
+    } else {
+      row(`${c.yellow}IDLE${c.reset} ${c.dim}– missed short entry, waiting for long${c.reset}`)
+    }
   } else {
     const sideColor = data.side === 'long' ? c.green : c.red
     const sideStr = data.side.toUpperCase()
     const leverage = `${TARGET_LEVERAGE}x`
-    line(`│  ${c.cyan}BTC PERP${c.reset}                                 ${sideColor}${c.bold}${sideStr}${c.reset} ${leverage}       │`)
-    line(`├${border('─')}┤`)
+    row(`${c.dim}BTC PERP${c.reset}            Position: ${sideColor}${c.bold}${sideStr}${c.reset} ${leverage}`)
+    console.log(`├${border()}┤`)
 
-    const entryStr = fmt(data.entry).padEnd(14)
-    const currentStr = fmt(data.current).padEnd(14)
-    line(`│  Entry:    ${entryStr}Current:   ${currentStr}    │`)
+    row(`Entry:   ${fmt(data.entry).padEnd(12)} Current: ${fmt(data.current)}`)
 
-    const pnlDollar = data.current - data.entry
-    const pnlDollarStr = (pnlDollar >= 0 ? '+' : '') + fmt(Math.abs(pnlDollar)).replace('$', '$')
-    if (pnlDollar >= 0) {
-      pnlDollarStr.replace('$', '+$')
-    }
+    const pnlDollar = data.side === 'short'
+      ? data.entry - data.current
+      : data.current - data.entry
     const pnlColor = data.profitPct >= 0 ? c.green : c.red
     const pnlLine = `${pnlColor}${(pnlDollar >= 0 ? '+' : '-')}${fmt(Math.abs(pnlDollar))} (${fmtPct(data.profitPct)})${c.reset}`
-    line(`│  PnL:      ${pnlLine}                                    │`)
-    line(`│                                                               │`)
+    row(`PnL:     ${pnlLine}`)
+    row('')
 
     // Target progress bar
     const targetPct = Math.min((data.profitPct / PROFIT_TARGET_PCT) * 100, 100)
-    const targetBar = progressBar(Math.max(targetPct, 0))
+    const targetBar = progressBar(Math.max(targetPct, 0), 15)
     const targetPctStr = Math.max(targetPct, 0).toFixed(0).padStart(3) + '%'
-    const targetPrice = fmt(data.target)
-    line(`│  Target ${c.green}[${targetBar}]${c.reset} ${targetPctStr} → ${targetPrice} (+${PROFIT_TARGET_PCT.toFixed(2)}%)  │`)
+    row(`Target ${c.green}[${targetBar}]${c.reset} ${targetPctStr} → ${fmt(data.target)}`)
 
     // Loss progress bar
     if (STOP_LOSS_PCT) {
       const lossPct = data.profitPct < 0 ? Math.min((Math.abs(data.profitPct) / STOP_LOSS_PCT) * 100, 100) : 0
-      const lossBar = progressBar(lossPct)
+      const lossBar = progressBar(lossPct, 15)
       const lossPctStr = lossPct.toFixed(0).padStart(3) + '%'
       const stopPrice = data.side === 'long'
         ? fmt(data.entry * (1 - STOP_LOSS_PCT / 100))
         : fmt(data.entry * (1 + STOP_LOSS_PCT / 100))
-      line(`│  Loss   ${c.red}[${lossBar}]${c.reset} ${lossPctStr} → ${stopPrice} (-${STOP_LOSS_PCT.toFixed(2)}%)  │`)
+      row(`Loss   ${c.red}[${lossBar}]${c.reset} ${lossPctStr} → ${stopPrice}`)
     } else {
-      line(`│  Loss   ${c.dim}[${progressBar(0)}]${c.reset}   ${c.dim}0% → No SL${c.reset}              │`)
+      row(`Loss   ${c.dim}[${progressBar(0, 15)}] No stop loss${c.reset}`)
     }
-    line(`│                                                               │`)
+    row('')
 
     // Liquidation info
     if (data.health !== undefined) {
       const healthPct = (data.health * 100).toFixed(1)
       const liqDistance = ((1 - data.health) * 100).toFixed(1)
-      line(`│  Liquidation: ${c.dim}~${liqDistance}% away${c.reset}    Health: ${healthPct}%                  │`)
+      row(`Liq: ${c.dim}~${liqDistance}% away${c.reset}  Health: ${healthPct}%`)
     }
   }
 
-  line(`│                                                               │`)
+  row('')
+  console.log(`├${border()}┤`)
 
   // Zone info
   const zone = data.zone.toUpperCase()
   const zoneColor = data.zone === 'long' ? c.green : c.red
   const hoursUntilFlip = data.zone === 'long' ? data.hoursUntilShort : data.hoursUntilLong
-  const nextZone = data.zone === 'long' ? 'short' : 'long'
   const config = loadZoneConfig()
+  const fmtTime = (readable, ampm) => {
+    const [h, m] = (readable || '0:00').split(':')
+    const hour = ampm === 'PM' && parseInt(h) > 12 ? parseInt(h) - 12 : h
+    return `${hour}:${m.padStart(2, '0')} ${ampm}`
+  }
   const nextTime = data.zone === 'long'
-    ? (config?.flipToShortReadable || '9:29') + ' AM'
-    : (config?.flipToLongReadable || '16:01').replace(/^(\d+):/, (m, h) => (parseInt(h) > 12 ? parseInt(h) - 12 : h) + ':') + ' PM'
-  line(`│  Zone: ${zoneColor}${zone}${c.reset} │ Next flip: ${fmtHours(hoursUntilFlip)} (${nextTime} ET)          │`)
+    ? fmtTime(config?.flipToShortReadable || '9:29', 'AM')
+    : fmtTime(config?.flipToLongReadable || '16:01', 'PM')
+  row(`Zone: ${zoneColor}${zone}${c.reset}  │  Flip in ${fmtHours(hoursUntilFlip)} (${nextTime} ET)`)
 
   // TP Zone info
   if (data.inTpZone && data.tpZonePeak) {
     const trailStop = fmt(data.tpZonePeak * (1 - TP_ZONE_TRAILING_STOP_PCT / 100))
-    line(`│  TP Zone: ${c.yellow}ACTIVE${c.reset} │ Peak: ${fmt(data.tpZonePeak)} │ Trail: ${trailStop}     │`)
+    row(`TP Zone: ${c.yellow}ACTIVE${c.reset}  Peak: ${fmt(data.tpZonePeak)}  Trail: ${trailStop}`)
   } else {
-    line(`│  TP Zone: ${c.dim}Inactive${c.reset}                                          │`)
+    row(`TP Zone: ${c.dim}Inactive${c.reset}`)
   }
 
-  line(`└${border('─')}┘`)
+  console.log(`└${border()}┘`)
 
   const now = DateTime.now().setZone(tz)
-  line(`${c.dim}Last update: ${now.toFormat('yyyy-MM-dd HH:mm:ss')} ET${c.reset}`)
+  console.log(`${c.dim}Updated: ${now.toFormat('HH:mm:ss')} ET${c.reset}`)
 }
 
 const account = privateKeyToAccount(process.env.PRIVATE_KEY)
@@ -483,6 +502,7 @@ const checkProfit = async () => {
       }
       renderDashboard({
         side: 'flat',
+        current: midPrice,
         zone: state.zone,
         hoursUntilShort: getHoursUntilShortZone(),
         hoursUntilLong: getHoursUntilLongZone(),
@@ -810,6 +830,7 @@ try {
   } else {
     renderDashboard({
       side: 'flat',
+      current: midPrice,
       zone: state.zone,
       hoursUntilShort: getHoursUntilShortZone(),
       hoursUntilLong: getHoursUntilLongZone(),
