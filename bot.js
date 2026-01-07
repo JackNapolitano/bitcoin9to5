@@ -30,6 +30,7 @@ const QUOTE_PRODUCT_ID = 0
 const TARGET_LEVERAGE = 10
 const SIZE_INCREMENT_X18 = 50000000000000n
 const PROFIT_TARGET_PCT = 1.0
+const STOP_LOSS_PCT = null // Not implemented yet
 const TP_ZONE_TRAILING_STOP_PCT = 0.5
 const TP_ZONE_HOURS_THRESHOLD = 6
 const POLL_INTERVAL = 30000
@@ -37,6 +38,16 @@ const STATE_FILE = '.bot-state.json'
 const MARKET_DATA_FILE = '.market-data.json'
 const MORNING_RANGE = { start: 7, end: 11 }
 const EVENING_RANGE = { start: 14, end: 18 }
+
+const colors = {
+  reset: '\x1b[0m',
+  green: '\x1b[32m',
+  red: '\x1b[31m',
+  yellow: '\x1b[33m',
+  cyan: '\x1b[36m',
+  bold: '\x1b[1m',
+  dim: '\x1b[2m'
+}
 
 const holidays = new Set([
   '2025-12-25',
@@ -144,9 +155,136 @@ const getHoursUntilShortZone = () => {
   return nextShort.diff(now, 'hours').hours
 }
 
+const getHoursUntilLongZone = () => {
+  const now = DateTime.now().setZone(tz)
+
+  const config = loadZoneConfig()
+  const longCron = config?.flipToLongTime || '1 16 * * 1-5'
+  const [minute, hour] = longCron.split(' ').map(Number)
+
+  let nextLong = now.set({ hour, minute, second: 0, millisecond: 0 })
+
+  if (nextLong <= now) {
+    nextLong = nextLong.plus({ days: 1 })
+  }
+
+  while (nextLong.weekday >= 6 || holidays.has(nextLong.toISODate())) {
+    nextLong = nextLong.plus({ days: 1 })
+  }
+
+  return nextLong.diff(now, 'hours').hours
+}
+
 const log = (kind, details) => {
   const now = DateTime.now().setZone(tz).toISO()
   console.log(`${now} ${kind}`, details)
+}
+
+const renderDashboard = (data) => {
+  const { c } = { c: colors }
+
+  const progressBar = (pct, width = 20) => {
+    const clamped = Math.min(Math.max(pct, 0), 100)
+    const filled = Math.round(clamped / 100 * width)
+    return '█'.repeat(filled) + '░'.repeat(width - filled)
+  }
+
+  const fmt = (n) => '$' + n.toLocaleString('en-US', { maximumFractionDigits: 0 })
+  const fmtPct = (n) => (n >= 0 ? '+' : '') + n.toFixed(2) + '%'
+  const fmtHours = (h) => {
+    const hrs = Math.floor(h)
+    const mins = Math.round((h - hrs) * 60)
+    return `${hrs}h ${mins}m`
+  }
+
+  // Clear screen and move cursor to top
+  console.clear()
+
+  const width = 63
+  const line = (content) => console.log(content)
+  const border = (char) => char.repeat(width)
+
+  line(`┌${border('─')}┐`)
+
+  if (data.side === 'flat') {
+    line(`│  ${c.dim}BTC PERP${c.reset}                                       ${c.dim}FLAT${c.reset}      │`)
+    line(`├${border('─')}┤`)
+    line(`│  ${c.dim}No open position${c.reset}                                          │`)
+  } else {
+    const sideColor = data.side === 'long' ? c.green : c.red
+    const sideStr = data.side.toUpperCase()
+    const leverage = `${TARGET_LEVERAGE}x`
+    line(`│  ${c.cyan}BTC PERP${c.reset}                                 ${sideColor}${c.bold}${sideStr}${c.reset} ${leverage}       │`)
+    line(`├${border('─')}┤`)
+
+    const entryStr = fmt(data.entry).padEnd(14)
+    const currentStr = fmt(data.current).padEnd(14)
+    line(`│  Entry:    ${entryStr}Current:   ${currentStr}    │`)
+
+    const pnlDollar = data.current - data.entry
+    const pnlDollarStr = (pnlDollar >= 0 ? '+' : '') + fmt(Math.abs(pnlDollar)).replace('$', '$')
+    if (pnlDollar >= 0) {
+      pnlDollarStr.replace('$', '+$')
+    }
+    const pnlColor = data.profitPct >= 0 ? c.green : c.red
+    const pnlLine = `${pnlColor}${(pnlDollar >= 0 ? '+' : '-')}${fmt(Math.abs(pnlDollar))} (${fmtPct(data.profitPct)})${c.reset}`
+    line(`│  PnL:      ${pnlLine}                                    │`)
+    line(`│                                                               │`)
+
+    // Target progress bar
+    const targetPct = Math.min((data.profitPct / PROFIT_TARGET_PCT) * 100, 100)
+    const targetBar = progressBar(Math.max(targetPct, 0))
+    const targetPctStr = Math.max(targetPct, 0).toFixed(0).padStart(3) + '%'
+    const targetPrice = fmt(data.target)
+    line(`│  Target ${c.green}[${targetBar}]${c.reset} ${targetPctStr} → ${targetPrice} (+${PROFIT_TARGET_PCT.toFixed(2)}%)  │`)
+
+    // Loss progress bar
+    if (STOP_LOSS_PCT) {
+      const lossPct = data.profitPct < 0 ? Math.min((Math.abs(data.profitPct) / STOP_LOSS_PCT) * 100, 100) : 0
+      const lossBar = progressBar(lossPct)
+      const lossPctStr = lossPct.toFixed(0).padStart(3) + '%'
+      const stopPrice = data.side === 'long'
+        ? fmt(data.entry * (1 - STOP_LOSS_PCT / 100))
+        : fmt(data.entry * (1 + STOP_LOSS_PCT / 100))
+      line(`│  Loss   ${c.red}[${lossBar}]${c.reset} ${lossPctStr} → ${stopPrice} (-${STOP_LOSS_PCT.toFixed(2)}%)  │`)
+    } else {
+      line(`│  Loss   ${c.dim}[${progressBar(0)}]${c.reset}   ${c.dim}0% → No SL${c.reset}              │`)
+    }
+    line(`│                                                               │`)
+
+    // Liquidation info
+    if (data.health !== undefined) {
+      const healthPct = (data.health * 100).toFixed(1)
+      const liqDistance = ((1 - data.health) * 100).toFixed(1)
+      line(`│  Liquidation: ${c.dim}~${liqDistance}% away${c.reset}    Health: ${healthPct}%                  │`)
+    }
+  }
+
+  line(`│                                                               │`)
+
+  // Zone info
+  const zone = data.zone.toUpperCase()
+  const zoneColor = data.zone === 'long' ? c.green : c.red
+  const hoursUntilFlip = data.zone === 'long' ? data.hoursUntilShort : data.hoursUntilLong
+  const nextZone = data.zone === 'long' ? 'short' : 'long'
+  const config = loadZoneConfig()
+  const nextTime = data.zone === 'long'
+    ? (config?.flipToShortReadable || '9:29') + ' AM'
+    : (config?.flipToLongReadable || '16:01').replace(/^(\d+):/, (m, h) => (parseInt(h) > 12 ? parseInt(h) - 12 : h) + ':') + ' PM'
+  line(`│  Zone: ${zoneColor}${zone}${c.reset} │ Next flip: ${fmtHours(hoursUntilFlip)} (${nextTime} ET)          │`)
+
+  // TP Zone info
+  if (data.inTpZone && data.tpZonePeak) {
+    const trailStop = fmt(data.tpZonePeak * (1 - TP_ZONE_TRAILING_STOP_PCT / 100))
+    line(`│  TP Zone: ${c.yellow}ACTIVE${c.reset} │ Peak: ${fmt(data.tpZonePeak)} │ Trail: ${trailStop}     │`)
+  } else {
+    line(`│  TP Zone: ${c.dim}Inactive${c.reset}                                          │`)
+  }
+
+  line(`└${border('─')}┘`)
+
+  const now = DateTime.now().setZone(tz)
+  line(`${c.dim}Last update: ${now.toFormat('yyyy-MM-dd HH:mm:ss')} ET${c.reset}`)
 }
 
 const account = privateKeyToAccount(process.env.PRIVATE_KEY)
@@ -343,6 +481,13 @@ const checkProfit = async () => {
         state.tpZonePeakPrice = null
         saveState()
       }
+      renderDashboard({
+        side: 'flat',
+        zone: state.zone,
+        hoursUntilShort: getHoursUntilShortZone(),
+        hoursUntilLong: getHoursUntilLongZone(),
+        inTpZone: false
+      })
       return
     }
 
@@ -367,11 +512,19 @@ const checkProfit = async () => {
       const belowEntry = midPrice < state.entryPrice
       const trailingStopPrice = state.tpZonePeakPrice * (1 - TP_ZONE_TRAILING_STOP_PCT / 100)
 
-      log('tp-zone', {
-        price: midPrice.toFixed(0),
-        peak: state.tpZonePeakPrice.toFixed(0),
-        closeAt: trailingStopPrice.toFixed(0),
-        floor: state.entryPrice.toFixed(0)
+      const targetPrice = state.entryPrice * (1 + PROFIT_TARGET_PCT / 100)
+      renderDashboard({
+        side: position.side,
+        entry: state.entryPrice,
+        current: midPrice,
+        profitPct,
+        target: targetPrice,
+        health: position.health,
+        zone: state.zone,
+        hoursUntilShort,
+        hoursUntilLong: getHoursUntilLongZone(),
+        inTpZone: true,
+        tpZonePeak: state.tpZonePeakPrice
       })
 
       if (dropFromPeak >= TP_ZONE_TRAILING_STOP_PCT || hoursUntilShort <= TP_ZONE_HOURS_THRESHOLD || belowEntry) {
@@ -396,12 +549,17 @@ const checkProfit = async () => {
       ? state.entryPrice * (1 + PROFIT_TARGET_PCT / 100)
       : state.entryPrice * (1 - PROFIT_TARGET_PCT / 100)
 
-    log('monitor', {
+    renderDashboard({
       side: position.side,
-      price: midPrice.toFixed(0),
-      entry: state.entryPrice.toFixed(0),
-      target: targetPrice.toFixed(0),
-      pct: profitPct.toFixed(2)
+      entry: state.entryPrice,
+      current: midPrice,
+      profitPct,
+      target: targetPrice,
+      health: position.health,
+      zone: state.zone,
+      hoursUntilShort: getHoursUntilShortZone(),
+      hoursUntilLong: getHoursUntilLongZone(),
+      inTpZone: false
     })
 
     if (profitPct >= PROFIT_TARGET_PCT) {
@@ -608,36 +766,56 @@ cron.schedule('*/5 14-18 * * 1-5', () => {
 
 cron.schedule('0 18 * * 1-5', analyzeAndUpdateConfig, { timezone: tz })
 
-console.log('Bot running - Nado Perps (smart flip strategy)')
-console.log('Account:', account.address)
-log('schedule', { short: zoneConfig?.flipToShortReadable || '9:29', long: zoneConfig?.flipToLongReadable || '16:01' })
-console.log(`Profit target: ${PROFIT_TARGET_PCT}% price move (~${PROFIT_TARGET_PCT * TARGET_LEVERAGE}% PnL)`)
-console.log(`TP zone: trailing stop ${TP_ZONE_TRAILING_STOP_PCT}%, ${TP_ZONE_HOURS_THRESHOLD}h threshold`)
-console.log(`Price check interval: ${POLL_INTERVAL / 1000}s`)
-console.log('Data collection: 7-11 AM, 2-6 PM ET (every 5 min). Analysis: 6 PM ET')
-
 try {
   const pos = await getPosition()
-  console.log('Position:', pos)
-
   const price = await getMarketPrice()
-  console.log('BTC Price:', price)
+  const midPrice = (Number(price.bid) + Number(price.ask)) / 2
 
   state.zone = getZone()
 
   if (pos.side !== 'flat' && !state.entryPrice) {
     if (pos.entryPrice) {
       state.entryPrice = pos.entryPrice
-      console.log('Entry price recovered from position:', state.entryPrice)
-    } else {
-      console.log('Warning: Position exists but no entry price available.')
     }
   }
 
   saveState()
-  console.log('State:', { zone: state.zone, entryPrice: state.entryPrice, inTpZone: state.inTpZone })
 
+  // Run analysis before rendering (it may print messages)
   analyzeAndUpdateConfig()
+
+  // Render initial dashboard (clears screen)
+  if (pos.side !== 'flat' && state.entryPrice) {
+    const priceDiff = pos.side === 'short'
+      ? state.entryPrice - midPrice
+      : midPrice - state.entryPrice
+    const profitPct = (priceDiff / state.entryPrice) * 100
+    const targetPrice = pos.side === 'long'
+      ? state.entryPrice * (1 + PROFIT_TARGET_PCT / 100)
+      : state.entryPrice * (1 - PROFIT_TARGET_PCT / 100)
+
+    renderDashboard({
+      side: pos.side,
+      entry: state.entryPrice,
+      current: midPrice,
+      profitPct,
+      target: targetPrice,
+      health: pos.health,
+      zone: state.zone,
+      hoursUntilShort: getHoursUntilShortZone(),
+      hoursUntilLong: getHoursUntilLongZone(),
+      inTpZone: state.inTpZone,
+      tpZonePeak: state.tpZonePeakPrice
+    })
+  } else {
+    renderDashboard({
+      side: 'flat',
+      zone: state.zone,
+      hoursUntilShort: getHoursUntilShortZone(),
+      hoursUntilLong: getHoursUntilLongZone(),
+      inTpZone: false
+    })
+  }
 } catch (err) {
   console.error('Startup check failed:', err.message)
   console.log('Will keep retrying via price monitor...')
