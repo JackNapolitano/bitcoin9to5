@@ -1,5 +1,6 @@
 import 'dotenv/config'
 import { readFileSync, writeFileSync, existsSync } from 'fs'
+import { createInterface } from 'readline'
 import cron from 'node-cron'
 import { DateTime } from 'luxon'
 import { createNadoClient, packOrderAppendix } from '@nadohq/client'
@@ -29,11 +30,20 @@ const BTC_PERP_PRODUCT_ID = 2
 const QUOTE_PRODUCT_ID = 0
 const TARGET_LEVERAGE = 10
 const SIZE_INCREMENT_X18 = 50000000000000n
-const PROFIT_TARGET_PCT = 1.0
-const STOP_LOSS_PCT = null // Not implemented yet
-const TP_ZONE_TRAILING_STOP_PCT = 0.5
-const TP_ZONE_HOURS_THRESHOLD = 6
 const POLL_INTERVAL = 30000
+
+// Stop loss modes: initial stop, trailing activation threshold, trailing distance
+const STOP_LOSS_MODES = {
+  tight:     { initial: 0.5,  trailActivation: 0.25, trailStop: 0.5 },
+  moderate:  { initial: 0.75, trailActivation: 0.25, trailStop: 0.5 },
+  symmetric: { initial: 1.0,  trailActivation: 0.5,  trailStop: 0.5 },
+  none: null
+}
+
+// Parse CLI arguments
+const stopLossArg = process.argv.find(a => a.startsWith('--stop-loss='))
+const cliStopLossMode = stopLossArg ? stopLossArg.split('=')[1] : null
+
 const STATE_FILE = '.bot-state.json'
 const MARKET_DATA_FILE = '.market-data.json'
 const MORNING_RANGE = { start: 7, end: 11 }
@@ -63,20 +73,111 @@ const holidays = new Set([
   '2026-12-25'
 ])
 
+// Interactive stop loss mode selection
+const promptStopLossMode = () => {
+  return new Promise((resolve) => {
+    const rl = createInterface({
+      input: process.stdin,
+      output: process.stdout
+    })
+
+    // Overview
+    console.log('')
+    console.log('┌────────────────────────────────────────────────────────────┐')
+    console.log('│  BTC 9-to-5 Trading Bot                                    │')
+    console.log('├────────────────────────────────────────────────────────────┤')
+    console.log('│                                                            │')
+    console.log(`│  Leverage: ${TARGET_LEVERAGE}x                                             │`)
+    console.log(`│  Note: all %s are BTC price moves (x${TARGET_LEVERAGE} for PnL impact)     │`)
+    console.log('│                                                            │')
+    console.log('│  Strategy:                                                 │')
+    console.log('│  • SHORT during US market hours (9:30 AM - 4 PM ET)        │')
+    console.log('│  • LONG overnight (4 PM - 9:30 AM ET)                      │')
+    console.log('│  • NO POSITION on weekends and holidays                    │')
+    console.log('│                                                            │')
+    console.log('│  Exits:                                                    │')
+    console.log('│  • Zone flip: position always closes when zone changes     │')
+    console.log('│                                                            │')
+    console.log('│  With Stop Loss (tight/moderate/symmetric):                │')
+    console.log('│  • Stop loss at 0.5%, 0.75%, or 1% against you             │')
+    console.log('│  • Trailing: activates at +0.25% profit, tracks peak,      │')
+    console.log('│    exits on 0.5% pullback from peak                        │')
+    console.log('│                                                            │')
+    console.log('│  With "None":                                              │')
+    console.log('│  • No stop loss (can ride losses to zone flip)             │')
+    console.log('│  • Takes profit at +1%                                     │')
+    console.log('│                                                            │')
+    console.log('│  Note: slippage/gaps may cause fills beyond stop levels    │')
+    console.log('│                                                            │')
+    console.log('└────────────────────────────────────────────────────────────┘')
+
+    // Stop loss selection
+    console.log('')
+    console.log('┌────────────────────────────────────────────────────────────┐')
+    console.log('│  Risk Mode                                                 │')
+    console.log('├────────────────────────────────────────────────────────────┤')
+    console.log('│  1. Tight     - 0.5% stop + trailing (recommended)         │')
+    console.log('│  2. Moderate  - 0.75% stop + trailing                      │')
+    console.log('│  3. Symmetric - 1% stop + trailing                         │')
+    console.log('│  4. None      - 1% profit target, no stop loss             │')
+    console.log('└────────────────────────────────────────────────────────────┘')
+    console.log('')
+
+    rl.question('Select [1-4]: ', (answer) => {
+      rl.close()
+      const modes = ['tight', 'moderate', 'symmetric', 'none']
+      const idx = parseInt(answer) - 1
+      if (idx >= 0 && idx < modes.length) {
+        resolve(modes[idx])
+      } else {
+        console.log('Invalid selection, defaulting to tight')
+        resolve('tight')
+      }
+    })
+  })
+}
+
+// Determine stop loss mode from CLI or prompt (always prompts unless CLI arg provided)
+const getStopLossMode = async () => {
+  // 1. Check CLI argument
+  if (cliStopLossMode && STOP_LOSS_MODES[cliStopLossMode] !== undefined) {
+    console.log(`Using stop loss mode from CLI: ${cliStopLossMode}`)
+    return cliStopLossMode
+  }
+
+  // 2. Prompt user
+  return await promptStopLossMode()
+}
+
 const loadState = () => {
   try {
     if (existsSync(STATE_FILE)) {
       const data = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
-      return { ...data, processing: false, inTpZone: data.inTpZone || false, tpZonePeakPrice: data.tpZonePeakPrice || null }
+      return {
+        ...data,
+        processing: false,
+        inTpZone: data.inTpZone || false,
+        tpZonePeakPrice: data.tpZonePeakPrice || null,
+        trailingActive: data.trailingActive || false,
+        peakPrice: data.peakPrice || null
+      }
     }
   } catch (err) {
     console.error('Failed to load state:', err.message)
   }
-  return { entryPrice: null, zone: 'long', processing: false, inTpZone: false, tpZonePeakPrice: null }
+  return {
+    entryPrice: null,
+    zone: 'long',
+    processing: false,
+    inTpZone: false,
+    tpZonePeakPrice: null,
+    trailingActive: false,
+    peakPrice: null
+  }
 }
 
 const saveState = () => {
-  const { processing, ...persistedState } = state
+  const { processing, stopLossMode, ...persistedState } = state
   writeFileSync(STATE_FILE, JSON.stringify(persistedState, null, 2))
 }
 
@@ -238,6 +339,13 @@ const renderDashboard = (data) => {
 
     row(`Entry:   ${fmt(data.entry).padEnd(12)} Current: ${fmt(data.current)}`)
 
+    // Position size
+    if (data.positionSize) {
+      const sizeBtc = data.positionSize.toFixed(4)
+      const notional = (data.positionSize * data.current).toLocaleString('en-US', { maximumFractionDigits: 0 })
+      row(`Size:    ${sizeBtc} BTC ($${notional})`)
+    }
+
     const pnlDollar = data.side === 'short'
       ? data.entry - data.current
       : data.current - data.entry
@@ -246,23 +354,43 @@ const renderDashboard = (data) => {
     row(`PnL:     ${pnlLine}`)
     row('')
 
-    // Target progress bar
-    const targetPct = Math.min((data.profitPct / PROFIT_TARGET_PCT) * 100, 100)
-    const targetBar = progressBar(Math.max(targetPct, 0), 15)
-    const targetPctStr = Math.max(targetPct, 0).toFixed(0).padStart(3) + '%'
-    row(`Target ${c.green}[${targetBar}]${c.reset} ${targetPctStr} → ${fmt(data.target)}`)
+    // Get stop loss config for this mode
+    const slMode = data.stopLossMode || 'none'
+    const slConfig = STOP_LOSS_MODES[slMode]
 
-    // Loss progress bar
-    if (STOP_LOSS_PCT) {
-      const lossPct = data.profitPct < 0 ? Math.min((Math.abs(data.profitPct) / STOP_LOSS_PCT) * 100, 100) : 0
+    if (data.trailingActive && data.trailStopPrice) {
+      // Trailing stop is active - show trailing info
+      const trailPct = slConfig ? slConfig.trailStop : 0.5
+      row(`${c.yellow}TRAILING${c.reset} Peak: ${fmt(data.peakPrice)}`)
+      row(`Stop:   ${fmt(data.trailStopPrice)} (${trailPct}% from peak)`)
+    } else if (slConfig) {
+      // Show stop loss progress
+      const stopPct = slConfig.initial
+      const lossPct = data.profitPct < 0 ? Math.min((Math.abs(data.profitPct) / stopPct) * 100, 100) : 0
       const lossBar = progressBar(lossPct, 15)
-      const lossPctStr = lossPct.toFixed(0).padStart(3) + '%'
       const stopPrice = data.side === 'long'
-        ? fmt(data.entry * (1 - STOP_LOSS_PCT / 100))
-        : fmt(data.entry * (1 + STOP_LOSS_PCT / 100))
-      row(`Loss   ${c.red}[${lossBar}]${c.reset} ${lossPctStr} → ${stopPrice}`)
+        ? fmt(data.entry * (1 - stopPct / 100))
+        : fmt(data.entry * (1 + stopPct / 100))
+      row(`Stop   ${c.red}[${lossBar}]${c.reset} ${stopPrice} (-${stopPct}%)`)
+
+      // Show trail activation threshold
+      const trailActivation = slConfig.trailActivation
+      const activationPrice = data.side === 'long'
+        ? fmt(data.entry * (1 + trailActivation / 100))
+        : fmt(data.entry * (1 - trailActivation / 100))
+      const activationPct = Math.min((data.profitPct / trailActivation) * 100, 100)
+      const activationBar = progressBar(Math.max(activationPct, 0), 15)
+      row(`Trail  ${c.cyan}[${activationBar}]${c.reset} ${activationPrice} (+${trailActivation}%)`)
     } else {
-      row(`Loss   ${c.dim}[${progressBar(0, 15)}] No stop loss${c.reset}`)
+      // "none" mode: show profit target progress (1% target)
+      const PROFIT_TARGET_PCT = 1.0
+      const targetProgress = data.profitPct > 0 ? Math.min((data.profitPct / PROFIT_TARGET_PCT) * 100, 100) : 0
+      const targetBar = progressBar(targetProgress, 15)
+      const targetPrice = data.side === 'long'
+        ? fmt(data.entry * (1 + PROFIT_TARGET_PCT / 100))
+        : fmt(data.entry * (1 - PROFIT_TARGET_PCT / 100))
+      row(`Target ${c.green}[${targetBar}]${c.reset} ${targetPrice} (+${PROFIT_TARGET_PCT}%)`)
+      row(`Stop   ${c.dim}disabled${c.reset}`)
     }
     row('')
 
@@ -292,12 +420,13 @@ const renderDashboard = (data) => {
     : fmtTime(config?.flipToLongReadable || '16:01', 'PM')
   row(`Zone: ${zoneColor}${zone}${c.reset}  │  Flip in ${fmtHours(hoursUntilFlip)} (${nextTime} ET)`)
 
-  // TP Zone info
-  if (data.inTpZone && data.tpZonePeak) {
-    const trailStop = fmt(data.tpZonePeak * (1 - TP_ZONE_TRAILING_STOP_PCT / 100))
-    row(`TP Zone: ${c.yellow}ACTIVE${c.reset}  Peak: ${fmt(data.tpZonePeak)}  Trail: ${trailStop}`)
+  // Stop loss mode info
+  const slModeDisplay = data.stopLossMode || 'none'
+  const slConfigFooter = STOP_LOSS_MODES[slModeDisplay]
+  if (slConfigFooter) {
+    row(`Risk: ${c.cyan}${slModeDisplay.toUpperCase()}${c.reset} (${slConfigFooter.initial}% stop, ${slConfigFooter.trailStop}% trail)`)
   } else {
-    row(`TP Zone: ${c.dim}Inactive${c.reset}`)
+    row(`Risk: ${c.dim}NONE${c.reset} (1% target, no stop)`)
   }
 
   console.log(`└${border()}┘`)
@@ -452,6 +581,9 @@ const enterPosition = async (side) => {
   const leverage = (notional / collateral).toFixed(1)
 
   state.entryPrice = Number(price)
+  state.trailingActive = false
+  state.peakPrice = null
+  // Legacy fields (to be removed)
   state.inTpZone = false
   state.tpZonePeakPrice = null
   saveState()
@@ -494,10 +626,11 @@ const checkProfit = async () => {
     const price = await getMarketPrice()
     const midPrice = (Number(price.bid) + Number(price.ask)) / 2
 
+    // Reset trailing state when flat
     if (position.side === 'flat') {
-      if (state.inTpZone) {
-        state.inTpZone = false
-        state.tpZonePeakPrice = null
+      if (state.trailingActive || state.peakPrice) {
+        state.trailingActive = false
+        state.peakPrice = null
         saveState()
       }
       renderDashboard({
@@ -506,7 +639,7 @@ const checkProfit = async () => {
         zone: state.zone,
         hoursUntilShort: getHoursUntilShortZone(),
         hoursUntilLong: getHoursUntilLongZone(),
-        inTpZone: false
+        trailingActive: false
       })
       return
     }
@@ -518,95 +651,130 @@ const checkProfit = async () => {
     const priceDiff = position.side === 'short'
       ? state.entryPrice - midPrice
       : midPrice - state.entryPrice
-
     const profitPct = (priceDiff / state.entryPrice) * 100
 
-    if (position.side === 'long' && state.inTpZone) {
-      if (midPrice > state.tpZonePeakPrice) {
-        state.tpZonePeakPrice = midPrice
-        saveState()
-      }
+    // Get stop loss config (null if mode is 'none')
+    const slConfig = stopLossConfig
 
-      const hoursUntilShort = getHoursUntilShortZone()
-      const dropFromPeak = ((state.tpZonePeakPrice - midPrice) / state.tpZonePeakPrice) * 100
-      const belowEntry = midPrice < state.entryPrice
-      const trailingStopPrice = state.tpZonePeakPrice * (1 - TP_ZONE_TRAILING_STOP_PCT / 100)
-
-      const targetPrice = state.entryPrice * (1 + PROFIT_TARGET_PCT / 100)
-      renderDashboard({
-        side: position.side,
-        entry: state.entryPrice,
-        current: midPrice,
-        profitPct,
-        target: targetPrice,
-        health: position.health,
-        zone: state.zone,
-        hoursUntilShort,
-        hoursUntilLong: getHoursUntilLongZone(),
-        inTpZone: true,
-        tpZonePeak: state.tpZonePeakPrice
-      })
-
-      if (dropFromPeak >= TP_ZONE_TRAILING_STOP_PCT || hoursUntilShort <= TP_ZONE_HOURS_THRESHOLD || belowEntry) {
-        const reason = belowEntry ? 'below-entry' : dropFromPeak >= TP_ZONE_TRAILING_STOP_PCT ? 'trailing-stop' : 'time-exit'
-        log('tp-zone-exit', {
-          reason,
+    if (slConfig) {
+      // 1. Check initial stop loss
+      if (profitPct <= -slConfig.initial) {
+        log('stop-loss', {
+          side: position.side,
           entry: state.entryPrice,
-          peak: state.tpZonePeakPrice,
           exit: midPrice,
-          profitPct: profitPct.toFixed(2),
-          hoursUntilShort: hoursUntilShort.toFixed(1)
+          lossPct: profitPct.toFixed(2)
         })
         await closePosition()
-        state.inTpZone = false
-        state.tpZonePeakPrice = null
+        state.trailingActive = false
+        state.peakPrice = null
         saveState()
+        return
       }
-      return
+
+      // 2. Check if trailing should activate
+      if (!state.trailingActive && profitPct >= slConfig.trailActivation) {
+        state.trailingActive = true
+        state.peakPrice = midPrice
+        saveState()
+        log('trailing-activated', {
+          side: position.side,
+          entry: state.entryPrice,
+          activationPrice: midPrice,
+          profitPct: profitPct.toFixed(2)
+        })
+      }
+
+      // 3. If trailing active, track peak and check stops
+      if (state.trailingActive) {
+        // Update peak price (highest for long, lowest for short)
+        const newPeak = position.side === 'long'
+          ? Math.max(state.peakPrice, midPrice)
+          : Math.min(state.peakPrice, midPrice)
+        if (newPeak !== state.peakPrice) {
+          state.peakPrice = newPeak
+          saveState()
+        }
+
+        // Calculate drop from peak
+        const dropFromPeak = position.side === 'long'
+          ? ((state.peakPrice - midPrice) / state.peakPrice) * 100
+          : ((midPrice - state.peakPrice) / state.peakPrice) * 100
+
+        // Check trailing stop
+        if (dropFromPeak >= slConfig.trailStop) {
+          log('trailing-stop', {
+            side: position.side,
+            entry: state.entryPrice,
+            peak: state.peakPrice,
+            exit: midPrice,
+            dropPct: dropFromPeak.toFixed(2),
+            profitPct: profitPct.toFixed(2)
+          })
+          await closePosition()
+          state.trailingActive = false
+          state.peakPrice = null
+          saveState()
+          return
+        }
+
+        // Breakeven protection: can't lose once trailing is active
+        if (profitPct < 0) {
+          log('breakeven-stop', {
+            side: position.side,
+            entry: state.entryPrice,
+            exit: midPrice,
+            profitPct: profitPct.toFixed(2)
+          })
+          await closePosition()
+          state.trailingActive = false
+          state.peakPrice = null
+          saveState()
+          return
+        }
+      }
+    } else {
+      // "none" mode: no stop loss, but take profit at 1%
+      const PROFIT_TARGET_PCT = 1.0
+      if (profitPct >= PROFIT_TARGET_PCT) {
+        log('profit-target', {
+          side: position.side,
+          entry: state.entryPrice,
+          exit: midPrice,
+          profitPct: profitPct.toFixed(2)
+        })
+        await closePosition()
+        return
+      }
     }
 
-    const targetPrice = position.side === 'long'
-      ? state.entryPrice * (1 + PROFIT_TARGET_PCT / 100)
-      : state.entryPrice * (1 - PROFIT_TARGET_PCT / 100)
+    // Calculate trailing stop price for dashboard
+    const trailStopPrice = state.trailingActive && slConfig
+      ? (position.side === 'long'
+          ? state.peakPrice * (1 - slConfig.trailStop / 100)
+          : state.peakPrice * (1 + slConfig.trailStop / 100))
+      : null
+
+    // Calculate position size in BTC
+    const positionSize = Math.abs(Number(position.btcAmount) / 1e18)
+    const collateral = Number(position.collateral) / 1e18
 
     renderDashboard({
       side: position.side,
       entry: state.entryPrice,
       current: midPrice,
       profitPct,
-      target: targetPrice,
       health: position.health,
       zone: state.zone,
       hoursUntilShort: getHoursUntilShortZone(),
       hoursUntilLong: getHoursUntilLongZone(),
-      inTpZone: false
+      trailingActive: state.trailingActive,
+      peakPrice: state.peakPrice,
+      trailStopPrice,
+      stopLossMode: activeStopLossMode,
+      positionSize,
+      collateral
     })
-
-    if (profitPct >= PROFIT_TARGET_PCT) {
-      if (position.side === 'long') {
-        const hoursUntilShort = getHoursUntilShortZone()
-        if (hoursUntilShort > TP_ZONE_HOURS_THRESHOLD) {
-          log('tp-zone-enter', {
-            entry: state.entryPrice,
-            currentPrice: midPrice,
-            profitPct: profitPct.toFixed(2),
-            hoursUntilShort: hoursUntilShort.toFixed(1)
-          })
-          state.inTpZone = true
-          state.tpZonePeakPrice = midPrice
-          saveState()
-          return
-        }
-      }
-
-      log('profit-take', {
-        side: position.side,
-        entry: state.entryPrice,
-        exit: midPrice,
-        profitPct: profitPct.toFixed(2)
-      })
-      await closePosition()
-    }
   } catch (err) {
     console.error('price check error:', err)
   } finally {
@@ -758,6 +926,11 @@ if (args.includes('--close')) {
   process.exit(0)
 }
 
+// Get stop loss mode (from CLI or prompt - not persisted)
+const activeStopLossMode = await getStopLossMode()
+const stopLossConfig = STOP_LOSS_MODES[activeStopLossMode]
+console.log(`Stop loss mode: ${activeStopLossMode}${stopLossConfig ? ` (initial: ${stopLossConfig.initial}%, trail: ${stopLossConfig.trailStop}%)` : ' (disabled)'}`)
+
 let shortTask = null
 let longTask = null
 
@@ -810,22 +983,32 @@ try {
       ? state.entryPrice - midPrice
       : midPrice - state.entryPrice
     const profitPct = (priceDiff / state.entryPrice) * 100
-    const targetPrice = pos.side === 'long'
-      ? state.entryPrice * (1 + PROFIT_TARGET_PCT / 100)
-      : state.entryPrice * (1 - PROFIT_TARGET_PCT / 100)
+
+    // Calculate trailing stop price if active
+    const trailStopPrice = state.trailingActive && stopLossConfig
+      ? (pos.side === 'long'
+          ? state.peakPrice * (1 - stopLossConfig.trailStop / 100)
+          : state.peakPrice * (1 + stopLossConfig.trailStop / 100))
+      : null
+
+    const positionSize = Math.abs(Number(pos.btcAmount) / 1e18)
+    const collateral = Number(pos.collateral) / 1e18
 
     renderDashboard({
       side: pos.side,
       entry: state.entryPrice,
       current: midPrice,
       profitPct,
-      target: targetPrice,
       health: pos.health,
       zone: state.zone,
       hoursUntilShort: getHoursUntilShortZone(),
       hoursUntilLong: getHoursUntilLongZone(),
-      inTpZone: state.inTpZone,
-      tpZonePeak: state.tpZonePeakPrice
+      trailingActive: state.trailingActive,
+      peakPrice: state.peakPrice,
+      trailStopPrice,
+      stopLossMode: activeStopLossMode,
+      positionSize,
+      collateral
     })
   } else {
     renderDashboard({
@@ -834,7 +1017,7 @@ try {
       zone: state.zone,
       hoursUntilShort: getHoursUntilShortZone(),
       hoursUntilLong: getHoursUntilLongZone(),
-      inTpZone: false
+      stopLossMode: activeStopLossMode
     })
   }
 } catch (err) {
